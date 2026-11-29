@@ -112,6 +112,8 @@ struct flb_kube {
     int namespace_exclude;
     int namespace_metadata_only;
     int dummy_meta;
+    struct mk_list *otel_resource_attributes;
+    int otel_keep_metadata;
     int tls_debug;
     int tls_verify;
     int tls_verify_hostname;
