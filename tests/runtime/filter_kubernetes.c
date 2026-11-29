@@ -27,6 +27,7 @@ struct kube_test {
 struct kube_test_result {
     const char *target;
     const char *suffix;
+    msgpack_object_array *otel_records;
     int   type;
     int   nMatched;
 };
@@ -252,10 +253,9 @@ static const struct {
     {"k8s.pod.annotation.prometheus.io/path", "prometheus.io/path", "annotations"},
 };
 
-static msgpack_object *find_field(msgpack_object *map, const char *name)
+static msgpack_object *find_field_with_length(msgpack_object *map, const char *name, size_t length)
 {
     size_t i;
-    size_t length = strlen(name);
     msgpack_object_kv *pair;
 
     if (map == NULL || map->type != MSGPACK_OBJECT_MAP) {
@@ -271,6 +271,11 @@ static msgpack_object *find_field(msgpack_object *map, const char *name)
     }
 
     return NULL;
+}
+
+static msgpack_object *find_field(msgpack_object *map, const char *name)
+{
+    return find_field_with_length(map, name, strlen(name));
 }
 
 static void check_resource_attributes(struct flb_log_event *event)
@@ -369,8 +374,121 @@ static int cb_check_resource_chunk(void *chunk, size_t size, void *data)
     return 0;
 }
 
+static int fixture_value_matches(msgpack_object *actual, msgpack_object *expected)
+{
+    size_t i;
+    msgpack_object *value;
+    msgpack_object_kv *pair;
+
+    if (actual == NULL || expected == NULL || actual->type != expected->type) {
+        return FLB_FALSE;
+    }
+
+    if (expected->type != MSGPACK_OBJECT_MAP) {
+        return msgpack_object_equal(*actual, *expected);
+    }
+
+    if (actual->via.map.size != expected->via.map.size) {
+        return FLB_FALSE;
+    }
+
+    for (i = 0; i < expected->via.map.size; i++) {
+        pair = &expected->via.map.ptr[i];
+        if (pair->key.type != MSGPACK_OBJECT_STR) {
+            return FLB_FALSE;
+        }
+        value = find_field_with_length(actual, pair->key.via.str.ptr, pair->key.via.str.size);
+        if (!fixture_value_matches(value, &pair->val)) {
+            return FLB_FALSE;
+        }
+    }
+
+    return FLB_TRUE;
+}
+
+static int cb_check_otel_fixture(void *chunk, size_t size, void *data)
+{
+    int ret;
+    int index;
+    int group_records = 0;
+    int group_open = FLB_FALSE;
+    int32_t record_type;
+    struct kube_test_result *result = data;
+    struct flb_log_event event;
+    struct flb_log_event_decoder decoder;
+    msgpack_object *expected;
+    msgpack_object *timestamp;
+    msgpack_object *schema;
+    msgpack_object *resource;
+    msgpack_object *attributes;
+
+    if (!TEST_CHECK_(result->otel_records->size > 0,
+                     "received output for a fully excluded fixture")) {
+        return -1;
+    }
+
+    ret = flb_log_event_decoder_init(&decoder, chunk, size);
+    if (!TEST_CHECK(ret == FLB_EVENT_DECODER_SUCCESS)) {
+        return -1;
+    }
+
+    flb_log_event_decoder_read_groups(&decoder, FLB_TRUE);
+    while (flb_log_event_decoder_next(&decoder, &event) == FLB_EVENT_DECODER_SUCCESS) {
+        ret = flb_log_event_decoder_get_record_type(&event, &record_type);
+        if (!TEST_CHECK(ret == 0)) {
+            break;
+        }
+
+        if (record_type == FLB_LOG_EVENT_GROUP_START) {
+            TEST_CHECK_(!group_open, "a resource group is already open");
+            group_open = FLB_TRUE;
+            group_records = 0;
+            schema = find_field(event.metadata, "schema");
+            TEST_CHECK_(schema != NULL && schema->type == MSGPACK_OBJECT_STR &&
+                        schema->via.str.size == 4 && memcmp(schema->via.str.ptr, "otlp", 4) == 0,
+                        "checking the resource group schema");
+            continue;
+        }
+        if (record_type == FLB_LOG_EVENT_GROUP_END) {
+            TEST_CHECK_(group_open && group_records > 0, "closing a nonempty resource group");
+            group_open = FLB_FALSE;
+            continue;
+        }
+
+        index = result->nMatched++;
+        if (!TEST_CHECK_((size_t) index < result->otel_records->size, "unexpected log record")) {
+            break;
+        }
+        expected = &result->otel_records->ptr[index];
+        timestamp = find_field(expected, "timestamp_ns");
+        TEST_CHECK_(timestamp != NULL && timestamp->type == MSGPACK_OBJECT_POSITIVE_INTEGER &&
+                    flb_time_to_nanosec(&event.timestamp) == timestamp->via.u64,
+                    "matching the log timestamp");
+        TEST_CHECK_(fixture_value_matches(event.body, find_field(expected, "body")),
+                    "matching the resource-only log body");
+
+        resource = find_field(event.group_attributes, "resource");
+        attributes = find_field(expected, "resource");
+        if (attributes == NULL) {
+            TEST_CHECK_(!group_open, "a standalone log has a resource group");
+        }
+        else {
+            TEST_CHECK_(group_open && fixture_value_matches(find_field(resource, "attributes"),
+                                                            attributes),
+                        "matching the exact OTLP resource attributes");
+            group_records++;
+        }
+    }
+
+    TEST_CHECK_(!group_open, "a resource group is missing its end marker");
+    TEST_CHECK(flb_log_event_decoder_get_last_result(&decoder) == FLB_EVENT_DECODER_SUCCESS);
+    flb_log_event_decoder_destroy(&decoder);
+
+    return 0;
+}
+
 static void kube_test_run(const char *target, int type, const char *suffix, int nExpected,
-                          int projection, va_list options)
+                          int projection, msgpack_object_array *otel_records, va_list options)
 {
     int ret;
     int in_ffd;
@@ -389,6 +507,7 @@ static void kube_test_run(const char *target, int type, const char *suffix, int 
     result.target = target;
     result.suffix = suffix;
     result.type = type;
+    result.otel_records = otel_records;
 
     ctx.flb = flb_create();
     TEST_CHECK_(ctx.flb != NULL, "initialising service");
@@ -467,8 +586,10 @@ static void kube_test_run(const char *target, int type, const char *suffix, int 
                                  "otel_resource_attributes", resource_fields[i].attribute, NULL);
             TEST_CHECK_(ret == 0, "selecting %s", resource_fields[i].attribute);
         }
-        ret = flb_filter_set(ctx.flb, filter_ffd, "otel_keep_metadata", "true", NULL);
-        TEST_CHECK_(ret == 0, "retaining the legacy body maps for comparison");
+        if (otel_records == NULL) {
+            ret = flb_filter_set(ctx.flb, filter_ffd, "otel_keep_metadata", "true", NULL);
+            TEST_CHECK_(ret == 0, "retaining the legacy body maps for comparison");
+        }
         wait_for_zero = FLB_TRUE;
     }
 
@@ -489,7 +610,12 @@ static void kube_test_run(const char *target, int type, const char *suffix, int 
 #endif
 
     /* Prepare output callback context*/
-    cb_data.cb = projection ? cb_check_resource_chunk : cb_check_result;
+    if (otel_records != NULL) {
+        cb_data.cb = cb_check_otel_fixture;
+    }
+    else {
+        cb_data.cb = projection ? cb_check_resource_chunk : cb_check_result;
+    }
     cb_data.data = &result;
 
     /* Output */
@@ -555,14 +681,71 @@ static void kube_test(const char *target, int type, const char *suffix, int nExp
     va_list options;
 
     va_start(options, nExpected);
-    kube_test_run(target, type, suffix, nExpected, FLB_FALSE, options);
+    kube_test_run(target, type, suffix, nExpected, FLB_FALSE, NULL, options);
     va_end(options);
 
     if (type == KUBE_TAIL) {
         va_start(options, nExpected);
-        kube_test_run(target, type, suffix, nExpected, FLB_TRUE, options);
+        kube_test_run(target, type, suffix, nExpected, FLB_TRUE, NULL, options);
         va_end(options);
     }
+}
+
+static void kube_test_otel(const char *target, ...)
+{
+    int ret;
+    size_t packed_size;
+    char path[PATH_MAX];
+    char *json;
+    char *packed;
+    va_list options;
+    msgpack_unpacked expected;
+
+    snprintf(path, sizeof(path), "otel/%s", target);
+    json = get_out_file_content(path, NULL);
+    if (json == NULL) {
+        return;
+    }
+
+    ret = flb_pack_json(json, strlen(json), &packed, &packed_size, NULL, NULL);
+    flb_free(json);
+    if (!TEST_CHECK_(ret == 0, "packing the expected OTLP fixture")) {
+        return;
+    }
+
+    msgpack_unpacked_init(&expected);
+    ret = msgpack_unpack_next(&expected, packed, packed_size, NULL);
+    if (TEST_CHECK_(ret == MSGPACK_UNPACK_SUCCESS && expected.data.type == MSGPACK_OBJECT_ARRAY,
+                    "reading the expected OTLP records")) {
+        va_start(options, target);
+        kube_test_run(target, KUBE_TAIL, NULL, expected.data.via.array.size, FLB_TRUE,
+                      &expected.data.via.array, options);
+        va_end(options);
+    }
+    msgpack_unpacked_destroy(&expected);
+    flb_free(packed);
+}
+
+static void flb_test_otel_core_base(void)
+{
+    kube_test_otel("core/core_base_fluent-bit", NULL);
+}
+
+static void flb_test_otel_core_no_meta(void)
+{
+    kube_test_otel("core/core_no-meta_text", NULL);
+}
+
+static void flb_test_otel_keep_log_disabled(void)
+{
+    kube_test_otel("options/options_keep-log-disabled_json", "Merge_Log", "On",
+                   "Keep_Log", "Off", NULL);
+}
+
+static void flb_test_otel_exclude_all(void)
+{
+    kube_test_otel("annotations-exclude/annotations-exclude_default_text",
+                   "K8s-Logging.Exclude", "On", NULL);
 }
 
 static int cb_check_local_logs_result(void *record, size_t size, void *data)
@@ -1529,6 +1712,10 @@ TEST_LIST = {
 #endif
     {"kube_core_base", flb_test_core_base},
     {"kube_core_no_meta", flb_test_core_no_meta},
+    {"kube_otel_core_base", flb_test_otel_core_base},
+    {"kube_otel_core_no_meta", flb_test_otel_core_no_meta},
+    {"kube_otel_keep_log_disabled", flb_test_otel_keep_log_disabled},
+    {"kube_otel_exclude_all", flb_test_otel_exclude_all},
     {"kube_core_unescaping_text", flb_test_core_unescaping_text},
     {"kube_core_unescaping_json", flb_test_core_unescaping_json},
     {"kube_core_base_with_namespace_labels_and_annotations", flb_test_core_base_with_namespace_labels_and_annotations},
