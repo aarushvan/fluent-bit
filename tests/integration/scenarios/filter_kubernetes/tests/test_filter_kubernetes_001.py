@@ -2,15 +2,23 @@ import contextlib
 import http.server
 import json
 import os
+import re
 import shlex
+import shutil
+import socket
 import ssl
+import subprocess
 import sys
 import threading
 
+import msgpack
 import pytest
+import requests
 import yaml
+from opentelemetry.proto.collector.logs.v1.logs_service_pb2 import ExportLogsServiceRequest
 
 from utils.data_utils import read_file
+from utils.fluent_bit_manager import FluentBitStartupError, fluent_bit_input_supports_config_property
 from utils.test_service import FluentBitTestService
 
 
@@ -190,6 +198,370 @@ def _probe_records(log_text):
                if record.get("message") == "malformed-pod-regression"]
     assert len(records) == 1
     return records
+
+
+@contextlib.contextmanager
+def _run_otlp_sink():
+    received = []
+
+    class OtlpSink(_KubeApiHandler):
+        def do_POST(self):
+            payload = ExportLogsServiceRequest.FromString(
+                self.rfile.read(int(self.headers["Content-Length"]))
+            )
+            received.extend(payload.resource_logs)
+            self.send_response(200)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+    with _run_kube_api_server(OtlpSink) as port:
+        yield port, received
+
+
+@pytest.mark.parametrize("projection", [False, True], ids=["legacy", "otel"])
+def test_filter_kubernetes_merge_and_exclude(tmp_path, projection):
+    config = _probe_config(tmp_path, use_kubelet=False)
+    pipeline = config["pipeline"]
+    tag = pipeline["inputs"][0]["tag"]
+    pipeline["inputs"] = [
+        {"name": "dummy", "tag": tag, "samples": 1, "dummy": json.dumps({
+            "stream": stream, "log": json.dumps({"message": stream}),
+        })}
+        for stream in ("stdout", "stderr")
+    ]
+    kube_filter = pipeline["filters"][0]
+    kube_filter.update({"merge_log": True, "keep_log": False, "k8s-logging.exclude": True})
+    if projection:
+        kube_filter["otel_resource_attributes"] = ["k8s.pod.uid", "k8s.pod.name"]
+    (tmp_path / "default_testpod.meta").write_text(json.dumps({
+        "metadata": {"uid": "merge-test-uid", "annotations": {"fluentbit.io/exclude_stderr": "true"}},
+    }), encoding="utf-8")
+
+    with _run_otlp_sink() as (port, resources):
+        pipeline["outputs"] = [{
+            "name": "opentelemetry", "match": "*", "host": "127.0.0.1", "port": port,
+            "logs_body_key": "$message", "logs_body_key_attributes": True,
+        }]
+        config_file = tmp_path / "merge-and-exclude.yaml"
+        config_file.write_text(yaml.safe_dump(config), encoding="utf-8")
+        service = FluentBitTestService(str(config_file))
+        try:
+            service.start()
+            service.wait_for_condition(lambda: resources, description="merged log reached OTLP sink")
+        finally:
+            service.stop()
+
+    records = [
+        (resource.resource.attributes, record)
+        for resource in resources
+        for scope in resource.scope_logs
+        for record in scope.log_records
+    ]
+    assert len(records) == 1
+    attributes, record = records[0]
+    fields = {item.key: item.value for item in record.attributes}
+    assert record.body.string_value == "stdout"
+    assert fields["stream"].string_value == "stdout"
+    assert "log" not in fields
+    if projection:
+        assert "kubernetes" not in fields
+        assert {item.key: item.value.string_value for item in attributes} == {
+            "k8s.pod.uid": "merge-test-uid", "k8s.pod.name": "testpod",
+        }
+    else:
+        assert not attributes
+        kube = {item.key: item.value for item in fields["kubernetes"].kvlist_value.values}
+        assert kube["pod_id"].string_value == "merge-test-uid"
+        assert kube["pod_name"].string_value == "testpod"
+
+
+@pytest.mark.parametrize(
+    "options,diagnostic",
+    [
+        ({"otel_resource_attributes": "k8s.pod.name,k8s.pod.uid"}, "one attribute per list item"),
+        ({"otel_resource_attributes": ["k8s.pod.name", "k8s.pod.name"]}, "duplicate OTLP resource"),
+        ({"otel_resource_attributes": ["pod_name"]}, "unsupported OTLP resource"),
+        ({"dummy_meta": True}, "requires pod metadata"),
+        ({"namespace_metadata_only": True}, "requires pod metadata"),
+    ],
+    ids=["comma-separated", "duplicate", "unknown", "dummy", "namespace-only"],
+)
+def test_filter_kubernetes_rejects_invalid_otel_projection(tmp_path, options, diagnostic):
+    config = _probe_config(tmp_path, use_kubelet=False)
+    kube_filter = config["pipeline"]["filters"][0]
+    kube_filter["otel_resource_attributes"] = ["k8s.pod.name"]
+    kube_filter.update(options)
+    config_file = tmp_path / "invalid-projection.yaml"
+    config_file.write_text(yaml.safe_dump(config), encoding="utf-8")
+    service = FluentBitTestService(str(config_file))
+    with pytest.raises(FluentBitStartupError, match="exited early"):
+        service.start()
+    assert diagnostic in read_file(service.flb.log_file)
+
+
+def _write_test_journal(tmp_path, records):
+    journal_remote = shutil.which("systemd-journal-remote")
+    if journal_remote is None and os.access("/usr/lib/systemd/systemd-journal-remote", os.X_OK):
+        journal_remote = "/usr/lib/systemd/systemd-journal-remote"
+    if journal_remote is None:
+        pytest.skip("systemd-journal-remote is required to generate the journal fixture")
+    if not fluent_bit_input_supports_config_property("systemd", "read_from_tail"):
+        pytest.skip("Fluent Bit was built without the systemd input")
+
+    journal_path = tmp_path / "journal"
+    journal_path.mkdir()
+    entries = []
+    for index, record in enumerate(records):
+        entries.append("\n".join([
+            f"__REALTIME_TIMESTAMP={1700000000000000 + index}",
+            "_BOOT_ID=0123456789abcdef0123456789abcdef",
+            "_MACHINE_ID=0123456789abcdef0123456789abcdef",
+            *[f"{key}={value}" for key, value in record.items()],
+        ]))
+    subprocess.run(
+        [journal_remote, "--output", str(journal_path / "fixture.journal"), "-"],
+        input="\n\n".join(entries) + "\n\n", text=True, check=True, timeout=10,
+    )
+    return journal_path
+
+
+@pytest.mark.parametrize("source", ["forward", "systemd"])
+@pytest.mark.parametrize("projection", [False, True], ids=["legacy", "otel"])
+def test_filter_kubernetes_journal_batch(tmp_path, source, projection):
+    config = _probe_config(tmp_path, use_kubelet=False)
+    pipeline = config["pipeline"]
+    kube_filter = pipeline["filters"][0]
+    kube_filter.update({"use_journal": True, "k8s-logging.exclude": True})
+    if projection:
+        kube_filter["otel_resource_attributes"] = ["k8s.pod.name", "k8s.pod.uid", "container.id"]
+
+    for pod in ("first", "second", "excluded"):
+        annotations = {"fluentbit.io/exclude": "true"} if pod == "excluded" else {}
+        (tmp_path / f"default_{pod}.meta").write_text(json.dumps({
+            "metadata": {"uid": f"{pod}-uid", "annotations": annotations},
+        }), encoding="utf-8")
+
+    def pod_record(pod, message, container_id=None):
+        record = {
+            "CONTAINER_NAME": f"k8s_app_{pod}_default_{pod}-uid_0",
+            "MESSAGE": message,
+        }
+        if container_id is not None:
+            record["CONTAINER_ID_FULL"] = container_id
+        return record
+
+    records = [
+        pod_record("first", "first", container_id="a" * 64),
+        {"MESSAGE": "host", "_SYSTEMD_UNIT": "kubelet.service"},
+        pod_record("excluded", "excluded"),
+        pod_record("second", "second", container_id="b" * 64),
+        pod_record("first", "first-restart", container_id="c" * 64),
+        pod_record("first", "first-missing-id"),
+    ]
+    expected = {
+        "first": {"k8s.pod.name": "first", "k8s.pod.uid": "first-uid", "container.id": "a" * 64},
+        "host": {},
+        "second": {"k8s.pod.name": "second", "k8s.pod.uid": "second-uid", "container.id": "b" * 64},
+        "first-restart": {"k8s.pod.name": "first", "k8s.pod.uid": "first-uid", "container.id": "c" * 64},
+        "first-missing-id": {"k8s.pod.name": "first", "k8s.pod.uid": "first-uid"},
+    }
+    if not projection:
+        del expected["host"]
+
+    if source == "systemd":
+        pipeline["inputs"] = [{
+            "name": "systemd", "tag": "kube.journal", "read_from_tail": False,
+            "path": str(_write_test_journal(tmp_path, records)),
+        }]
+    else:
+        pipeline["inputs"] = [{
+            "name": "forward", "listen": "127.0.0.1", "port": "${FLUENT_BIT_TEST_LISTENER_PORT}",
+        }]
+
+    with _run_otlp_sink() as (port, resources):
+        pipeline["outputs"] = [{
+            "name": "opentelemetry", "match": "*", "host": "127.0.0.1", "port": port,
+            "logs_body_key": "$MESSAGE", "logs_body_key_attributes": True,
+        }]
+        config_file = tmp_path / "journal-batch.yaml"
+        config_file.write_text(yaml.safe_dump(config), encoding="utf-8")
+        service = FluentBitTestService(str(config_file))
+        try:
+            service.start()
+            if source == "forward":
+                # A single Forward message sends all entries to the filter as one batch.
+                packet = msgpack.packb(["kube.journal", [[1700000000, record] for record in records]])
+                address = ("127.0.0.1", service.flb_listener_port)
+                with socket.create_connection(address, timeout=10) as sock:
+                    sock.sendall(packet)
+            service.wait_for_condition(
+                lambda: sum(
+                    len(scope.log_records)
+                    for resource in resources
+                    for scope in resource.scope_logs
+                ) >= len(expected),
+                description="journal entries reached the OTLP sink",
+            )
+        finally:
+            service.stop()
+
+    seen = []
+    for resource in resources:
+        attributes = {item.key: item.value.string_value for item in resource.resource.attributes}
+        for scope in resource.scope_logs:
+            for record in scope.log_records:
+                message = record.body.string_value
+                fields = {item.key: item.value for item in record.attributes}
+                assert attributes == (expected[message] if projection else {})
+                if projection:
+                    assert "kubernetes" not in fields
+                    if message == "host":
+                        assert fields["_SYSTEMD_UNIT"].string_value == "kubelet.service"
+                else:
+                    kube = {item.key: item.value.string_value
+                            for item in fields["kubernetes"].kvlist_value.values}
+                    assert kube["pod_name"] == expected[message]["k8s.pod.name"]
+                    assert kube["pod_id"] == expected[message]["k8s.pod.uid"]
+                seen.append(message)
+    assert seen == list(expected)
+
+
+@pytest.mark.parametrize(
+    "keep_metadata,missing_only", [(False, False), (True, False), (False, True)],
+    ids=["resource-only", "with-legacy-maps", "no-matching-attributes"],
+)
+def test_filter_kubernetes_otel_resources_from_tail(tmp_path, keep_metadata, missing_only):
+    config = _probe_config(tmp_path, use_kubelet=False)
+    pipeline = config["pipeline"]
+    pipeline["inputs"] = [{
+        "name": "tail", "path": str(tmp_path / "*.log"),
+        "tag": "kube.*", "read_from_head": True,
+    }]
+    kube_filter = pipeline["filters"][0]
+    tag_directory = re.sub(r"[/\\:.]+", ".", str(tmp_path)).lstrip(".")
+    kube_filter["kube_tag_prefix"] = f"kube.{tag_directory}."
+    kube_filter["otel_resource_attributes"] = [
+        "k8s.namespace.name", "k8s.pod.name", "k8s.pod.uid", "k8s.node.name",
+        "k8s.container.name", "container.id", "k8s.pod.label.example.com/team",
+        "k8s.pod.annotation.example.com/revision", "k8s.pod.label.missing",
+    ]
+    if missing_only:
+        kube_filter["otel_resource_attributes"] = ["k8s.pod.label.missing"]
+    kube_filter["otel_keep_metadata"] = keep_metadata
+    expected = {}
+    for pod in ("first", "second"):
+        (tmp_path / f"default_{pod}.meta").write_text(json.dumps({
+            "metadata": {
+                "uid": f"{pod}-uid",
+                "labels": {"example.com/team": pod, "unselected": "ignored"},
+                "annotations": {"example.com/revision": "", "unselected": "ignored"},
+            },
+            "spec": {"nodeName": "worker"},
+        }), encoding="utf-8")
+
+    for pod, container_id in [("first", "a" * 64), ("first", "b" * 64), ("second", "c" * 64)]:
+        attributes = {
+            "k8s.namespace.name": "default",
+            "k8s.pod.name": pod,
+            "k8s.pod.uid": f"{pod}-uid",
+            "k8s.node.name": "worker",
+            "k8s.container.name": "app",
+            "container.id": container_id,
+            "k8s.pod.label.example.com/team": pod,
+            "k8s.pod.annotation.example.com/revision": "",
+        }
+        messages = [f"{pod}-{container_id[0]}-{i}" for i in range(2)]
+        expected.update((message, {} if missing_only else attributes) for message in messages)
+        (tmp_path / f"{pod}_default_app-{container_id}.log").write_text(
+            "\n".join(messages) + "\n", encoding="utf-8",
+        )
+
+    with _run_otlp_sink() as (port, resources):
+        pipeline["outputs"].append({
+            "name": "opentelemetry", "match": "*", "host": "127.0.0.1", "port": port,
+            "logs_body_key": "$log", "logs_body_key_attributes": True,
+        })
+        config_file = tmp_path / "otel-resource.yaml"
+        config_file.write_text(yaml.safe_dump(config), encoding="utf-8")
+        service = Service(str(config_file))
+        service.start()
+        try:
+            service.service.wait_for_condition(
+                lambda: sum(
+                    len(scope.log_records)
+                    for resource in resources
+                    for scope in resource.scope_logs
+                ) >= len(expected),
+                timeout=20,
+                description="all pod log records reached the OTLP sink",
+            )
+            service.service.wait_for_condition(
+                lambda: sum(
+                    line.startswith("{") for line in service.read_log().splitlines()
+                ) >= len(expected),
+                timeout=20,
+                description="all pod log records reached stdout",
+            )
+            log_text = service.read_log()
+        finally:
+            service.stop()
+
+    seen = []
+    for resource in resources:
+        attributes = {item.key: item.value.string_value for item in resource.resource.attributes}
+        for scope in resource.scope_logs:
+            for record in scope.log_records:
+                message = record.body.string_value
+                assert attributes == expected[message]
+                assert ("kubernetes" in {item.key for item in record.attributes}) == keep_metadata
+                seen.append(message)
+    assert sorted(seen) == sorted(expected)
+    records = [json.loads(line) for line in log_text.splitlines() if line.startswith("{")]
+    assert {record["log"] for record in records} == expected.keys()
+    assert all(("kubernetes" in record) == keep_metadata for record in records)
+
+
+def test_filter_kubernetes_otel_preserves_grouped_input(tmp_path):
+    config = _probe_config(tmp_path, use_kubelet=False)
+    pipeline = config["pipeline"]
+    tag = pipeline["inputs"][0]["tag"]
+    pipeline["inputs"] = [{
+        "name": "opentelemetry", "listen": "127.0.0.1",
+        "port": "${FLUENT_BIT_TEST_LISTENER_PORT}", "tag": tag,
+    }]
+    pipeline["filters"][0]["otel_resource_attributes"] = ["k8s.pod.name", "k8s.pod.uid"]
+    (tmp_path / "default_testpod.meta").write_text(
+        '{"metadata":{"uid":"metadata-uid"}}', encoding="utf-8",
+    )
+    payload = ExportLogsServiceRequest()
+    resource = payload.resource_logs.add(schema_url="https://example.com/resource")
+    resource.resource.attributes.add(key="k8s.pod.uid").value.string_value = "original-uid"
+    scope = resource.scope_logs.add(schema_url="https://example.com/scope")
+    scope.scope.name = "sdk"
+    record = scope.log_records.add(time_unix_nano=1700000000000000000)
+    record.body.string_value = "original-body"
+    record.attributes.add(key="original").value.string_value = "value"
+
+    with _run_otlp_sink() as (port, resources):
+        pipeline["outputs"] = [{
+            "name": "opentelemetry", "match": "*", "host": "127.0.0.1", "port": port,
+        }]
+        config_file = tmp_path / "otel-grouped.yaml"
+        config_file.write_text(yaml.safe_dump(config), encoding="utf-8")
+        service = FluentBitTestService(str(config_file))
+        try:
+            service.start()
+            response = requests.post(
+                f"http://127.0.0.1:{service.flb_listener_port}/v1/logs",
+                data=payload.SerializeToString(),
+                headers={"Content-Type": "application/x-protobuf"}, timeout=20,
+            )
+            assert response.status_code == 201, response.text
+            service.wait_for_condition(lambda: resources, description="grouped log reached OTLP sink")
+        finally:
+            service.stop()
+
+    assert resources == [resource]
 
 
 @pytest.mark.parametrize("use_kubelet", [True, False], ids=["kubelet", "api"])
