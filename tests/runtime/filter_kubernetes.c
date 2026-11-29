@@ -2,6 +2,8 @@
 
 #define _GNU_SOURCE /* for accept4 */
 #include <fluent-bit.h>
+#include <fluent-bit/flb_log_event_decoder.h>
+#include <fluent-bit/flb_pack.h>
 #include <fluent-bit/flb_time.h>
 #include <fluent-bit/flb_info.h>
 #include "flb_tests_runtime.h"
@@ -234,17 +236,151 @@ exit:
     return 0;
 }
 
-static void kube_test(const char *target, int type, const char *suffix, int nExpected, ...)
+static const struct {
+    const char *attribute;
+    const char *field;
+    const char *map;
+} resource_fields[] = {
+    {"k8s.namespace.name", "namespace_name", NULL},
+    {"k8s.pod.name", "pod_name", NULL},
+    {"k8s.pod.uid", "pod_id", NULL},
+    {"k8s.pod.ip", "pod_ip", NULL},
+    {"k8s.node.name", "host", NULL},
+    {"k8s.container.name", "container_name", NULL},
+    {"container.id", "docker_id", NULL},
+    {"k8s.pod.label.app.kubernetes.io/name", "app.kubernetes.io/name", "labels"},
+    {"k8s.pod.annotation.prometheus.io/path", "prometheus.io/path", "annotations"},
+};
+
+static msgpack_object *find_field(msgpack_object *map, const char *name)
+{
+    size_t i;
+    size_t length = strlen(name);
+    msgpack_object_kv *pair;
+
+    if (map == NULL || map->type != MSGPACK_OBJECT_MAP) {
+        return NULL;
+    }
+
+    for (i = 0; i < map->via.map.size; i++) {
+        pair = &map->via.map.ptr[i];
+        if (pair->key.type == MSGPACK_OBJECT_STR && pair->key.via.str.size == length &&
+            memcmp(pair->key.via.str.ptr, name, length) == 0) {
+            return &pair->val;
+        }
+    }
+
+    return NULL;
+}
+
+static void check_resource_attributes(struct flb_log_event *event)
+{
+    size_t i;
+    size_t count = 0;
+    msgpack_object *kube;
+    msgpack_object *resource;
+    msgpack_object *attributes;
+    msgpack_object *source;
+    msgpack_object *expected;
+    msgpack_object *actual;
+    msgpack_object *schema;
+
+    kube = find_field(event->body, "kubernetes");
+    resource = find_field(event->group_attributes, "resource");
+    attributes = find_field(resource, "attributes");
+
+    for (i = 0; i < sizeof(resource_fields) / sizeof(resource_fields[0]); i++) {
+        source = kube;
+        if (resource_fields[i].map != NULL) {
+            source = find_field(source, resource_fields[i].map);
+        }
+        expected = find_field(source, resource_fields[i].field);
+        actual = find_field(attributes, resource_fields[i].attribute);
+        if (expected == NULL) {
+            TEST_CHECK_(actual == NULL, "omitting %s", resource_fields[i].attribute);
+            continue;
+        }
+
+        count++;
+        if (!TEST_CHECK_(expected->type == MSGPACK_OBJECT_STR &&
+                         actual != NULL && actual->type == MSGPACK_OBJECT_STR,
+                         "reading %s", resource_fields[i].attribute)) {
+            continue;
+        }
+        TEST_CHECK_(actual->via.str.size == expected->via.str.size &&
+                    memcmp(actual->via.str.ptr, expected->via.str.ptr, expected->via.str.size) == 0,
+                    "matching %s", resource_fields[i].attribute);
+    }
+
+    if (count > 0) {
+        TEST_CHECK(attributes != NULL && attributes->type == MSGPACK_OBJECT_MAP &&
+                   attributes->via.map.size == count);
+        schema = find_field(event->group_metadata, "schema");
+        TEST_CHECK(schema != NULL && schema->type == MSGPACK_OBJECT_STR &&
+                   schema->via.str.size == 4 && memcmp(schema->via.str.ptr, "otlp", 4) == 0);
+    }
+    else {
+        TEST_CHECK(event->group_attributes == NULL);
+    }
+}
+
+static int cb_check_resource_chunk(void *chunk, size_t size, void *data)
+{
+    int ret;
+    int length;
+    size_t buffer_size;
+    char *body;
+    char *record;
+    struct flb_log_event event;
+    struct flb_log_event_decoder decoder;
+
+    ret = flb_log_event_decoder_init(&decoder, chunk, size);
+    if (!TEST_CHECK(ret == FLB_EVENT_DECODER_SUCCESS)) {
+        return -1;
+    }
+
+    while (flb_log_event_decoder_next(&decoder, &event) == FLB_EVENT_DECODER_SUCCESS) {
+        check_resource_attributes(&event);
+
+        /* Check the same body and timestamp fixture used by the legacy run. */
+        body = flb_msgpack_to_json_str(decoder.record_length + 128, event.body, FLB_FALSE);
+        if (!TEST_CHECK(body != NULL)) {
+            break;
+        }
+        buffer_size = strlen(body) + 32;
+        record = flb_malloc(buffer_size);
+        if (!TEST_CHECK(record != NULL)) {
+            flb_free(body);
+            break;
+        }
+        length = snprintf(record, buffer_size, "[%f,%s]", flb_time_to_double(&event.timestamp), body);
+        flb_free(body);
+        if (!TEST_CHECK(length > 0 && (size_t) length < buffer_size)) {
+            flb_free(record);
+            break;
+        }
+        cb_check_result(record, length, data);
+    }
+
+    TEST_CHECK(flb_log_event_decoder_get_last_result(&decoder) == FLB_EVENT_DECODER_SUCCESS);
+    TEST_CHECK(decoder.current_group_metadata == NULL);
+    flb_log_event_decoder_destroy(&decoder);
+
+    return 0;
+}
+
+static void kube_test_run(const char *target, int type, const char *suffix, int nExpected,
+                          int projection, va_list options)
 {
     int ret;
     int in_ffd;
     int filter_ffd;
     int out_ffd;
     int wait_for_zero = FLB_FALSE;
+    size_t i;
     char *key;
     char *value;
     char path[PATH_MAX];
-    va_list va;
     struct kube_test ctx;
     struct flb_lib_out_cb cb_data;
     struct kube_test_result result = {0};
@@ -307,9 +443,8 @@ static void kube_test(const char *target, int type, const char *suffix, int nExp
     TEST_CHECK_(ret == 0, "setting filter options");
 
     /* Iterate number of arguments for filter_kubernetes additional options */
-    va_start(va, nExpected);
-    while ((key = va_arg(va, char *))) {
-        value = va_arg(va, char *);
+    while ((key = va_arg(options, char *))) {
+        value = va_arg(options, char *);
         if (!value) {
             /* Wrong parameter */
             break;
@@ -318,10 +453,24 @@ static void kube_test(const char *target, int type, const char *suffix, int nExp
             strcasecmp(value, "On") == 0) {
             wait_for_zero = FLB_TRUE;
         }
+        if (projection && strcasecmp(key, "Namespace_Metadata_Only") == 0 &&
+            strcasecmp(value, "On") == 0) {
+            goto exit;
+        }
         ret = flb_filter_set(ctx.flb, filter_ffd, key, value, NULL);
         TEST_CHECK_(ret == 0, "setting filter additional options");
     }
-    va_end(va);
+
+    if (projection) {
+        for (i = 0; i < sizeof(resource_fields) / sizeof(resource_fields[0]); i++) {
+            ret = flb_filter_set(ctx.flb, filter_ffd,
+                                 "otel_resource_attributes", resource_fields[i].attribute, NULL);
+            TEST_CHECK_(ret == 0, "selecting %s", resource_fields[i].attribute);
+        }
+        ret = flb_filter_set(ctx.flb, filter_ffd, "otel_keep_metadata", "true", NULL);
+        TEST_CHECK_(ret == 0, "retaining the legacy body maps for comparison");
+        wait_for_zero = FLB_TRUE;
+    }
 
     if (type == KUBE_TAIL) {
         ret = flb_filter_set(ctx.flb, filter_ffd,
@@ -340,16 +489,17 @@ static void kube_test(const char *target, int type, const char *suffix, int nExp
 #endif
 
     /* Prepare output callback context*/
-    cb_data.cb = cb_check_result;
+    cb_data.cb = projection ? cb_check_resource_chunk : cb_check_result;
     cb_data.data = &result;
 
     /* Output */
     out_ffd = flb_output(ctx.flb, "lib", (void *) &cb_data);
     TEST_CHECK_(out_ffd >= 0, "initialising output");
-    flb_output_set(ctx.flb, out_ffd,
-                   "Match", "kube.*",
-                   "format", "json",
-                   NULL);
+    ret = flb_output_set(ctx.flb, out_ffd,
+                         "Match", "kube.*",
+                         "format", projection ? "msgpack" : "json",
+                         "data_mode", projection ? "chunk" : "single_record",
+                         NULL);
     TEST_CHECK_(ret == 0, "setting output options");
 
 #ifdef FLB_HAVE_SYSTEMD
@@ -380,7 +530,7 @@ static void kube_test(const char *target, int type, const char *suffix, int nExp
     }
 #endif
 
-    /* Zero-output namespace exclusion cases must observe the full timeout. */
+    /* Observe the full timeout when asserting that a stream was dropped. */
     if (nExpected == 0 && wait_for_zero == FLB_TRUE) {
         flb_time_msleep(KUBE_TEST_TIMEOUT_MS);
     }
@@ -388,15 +538,30 @@ static void kube_test(const char *target, int type, const char *suffix, int nExp
         wait_with_timeout(KUBE_TEST_TIMEOUT_MS, &result.nMatched, nExpected);
     }
 
-    TEST_CHECK(result.nMatched == nExpected);
-    TEST_MSG("result.nMatched: %i\nnExpected: %i", result.nMatched, nExpected);
-
     ret = flb_stop(ctx.flb);
     TEST_CHECK_(ret == 0, "stopping engine");
+
+    TEST_CHECK(result.nMatched == nExpected);
+    TEST_MSG("result.nMatched: %i\nnExpected: %i", result.nMatched, nExpected);
 
 exit:
     if (ctx.flb) {
         flb_destroy(ctx.flb);
+    }
+}
+
+static void kube_test(const char *target, int type, const char *suffix, int nExpected, ...)
+{
+    va_list options;
+
+    va_start(options, nExpected);
+    kube_test_run(target, type, suffix, nExpected, FLB_FALSE, options);
+    va_end(options);
+
+    if (type == KUBE_TAIL) {
+        va_start(options, nExpected);
+        kube_test_run(target, type, suffix, nExpected, FLB_TRUE, options);
+        va_end(options);
     }
 }
 
