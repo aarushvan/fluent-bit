@@ -691,7 +691,7 @@ static void kube_test(const char *target, int type, const char *suffix, int nExp
     }
 }
 
-static void kube_test_otel(const char *target, ...)
+static void kube_test_otel(const char *target, const char *fixture, ...)
 {
     int ret;
     size_t packed_size;
@@ -701,7 +701,7 @@ static void kube_test_otel(const char *target, ...)
     va_list options;
     msgpack_unpacked expected;
 
-    snprintf(path, sizeof(path), "otel/%s", target);
+    snprintf(path, sizeof(path), "otel/%s", fixture != NULL ? fixture : target);
     json = get_out_file_content(path, NULL);
     if (json == NULL) {
         return;
@@ -717,7 +717,7 @@ static void kube_test_otel(const char *target, ...)
     ret = msgpack_unpack_next(&expected, packed, packed_size, NULL);
     if (TEST_CHECK_(ret == MSGPACK_UNPACK_SUCCESS && expected.data.type == MSGPACK_OBJECT_ARRAY,
                     "reading the expected OTLP records")) {
-        va_start(options, target);
+        va_start(options, fixture);
         kube_test_run(target, KUBE_TAIL, NULL, expected.data.via.array.size, FLB_TRUE,
                       &expected.data.via.array, options);
         va_end(options);
@@ -728,24 +728,78 @@ static void kube_test_otel(const char *target, ...)
 
 static void flb_test_otel_core_base(void)
 {
-    kube_test_otel("core/core_base_fluent-bit", NULL);
+    kube_test_otel("core/core_base_fluent-bit", NULL, NULL);
 }
 
 static void flb_test_otel_core_no_meta(void)
 {
-    kube_test_otel("core/core_no-meta_text", NULL);
+    kube_test_otel("core/core_no-meta_text", NULL, NULL);
 }
 
 static void flb_test_otel_keep_log_disabled(void)
 {
-    kube_test_otel("options/options_keep-log-disabled_json", "Merge_Log", "On",
+    kube_test_otel("options/options_keep-log-disabled_json", NULL, "Merge_Log", "On",
                    "Keep_Log", "Off", NULL);
 }
 
 static void flb_test_otel_exclude_all(void)
 {
-    kube_test_otel("annotations-exclude/annotations-exclude_default_text",
+    kube_test_otel("annotations-exclude/annotations-exclude_default_text", "empty",
                    "K8s-Logging.Exclude", "On", NULL);
+}
+
+static void flb_test_otel_namespace_exclude_enabled(void)
+{
+    kube_test_otel("namespace-exclude/namespace-exclude-true_base_text", "empty",
+                   "Namespace_Exclude", "On", NULL);
+}
+
+static void flb_test_otel_namespace_exclude_false(void)
+{
+    kube_test_otel("namespace-exclude/namespace-exclude-false_base_text", NULL,
+                   "Namespace_Exclude", "On", NULL);
+}
+
+static void flb_test_otel_namespace_exclude_disabled(void)
+{
+    kube_test_otel("namespace-exclude/namespace-exclude-true_base_text", NULL,
+                   "Namespace_Exclude", "Off", NULL);
+}
+
+static void flb_test_otel_namespace_exclude_ignores_stdout_annotation(void)
+{
+    kube_test_otel("namespace-exclude/namespace-exclude-stdout_base_text", NULL,
+                   "Namespace_Exclude", "On", NULL);
+}
+
+static void flb_test_otel_namespace_exclude_pod_override(void)
+{
+    kube_test_otel("namespace-exclude/namespace-exclude-true_override_text", NULL,
+                   "Namespace_Exclude", "On", NULL);
+}
+
+static void flb_test_otel_namespace_exclude_invalid_pod_override(void)
+{
+    kube_test_otel("namespace-exclude/namespace-exclude-true_invalid-override_text", "empty",
+                   "Namespace_Exclude", "On", NULL);
+}
+
+static void flb_test_otel_namespace_exclude_stream_override(void)
+{
+    kube_test_otel("namespace-exclude/namespace-exclude-true_stream-override_text", NULL,
+                   "Namespace_Exclude", "On", NULL);
+}
+
+static void flb_test_otel_namespace_exclude_with_pod_exclude(void)
+{
+    kube_test_otel("annotations-exclude/annotations-exclude_default_text", "empty",
+                   "Namespace_Exclude", "On", "K8s-Logging.Exclude", "On", NULL);
+}
+
+static void flb_test_otel_namespace_labels_and_annotations(void)
+{
+    kube_test_otel("core/core_base-with-namespace-labels-and-annotations_fluent-bit", NULL,
+                   "Namespace_Labels", "On", "Namespace_Annotations", "On", NULL);
 }
 
 static int cb_check_local_logs_result(void *record, size_t size, void *data)
@@ -1716,6 +1770,17 @@ TEST_LIST = {
     {"kube_otel_core_no_meta", flb_test_otel_core_no_meta},
     {"kube_otel_keep_log_disabled", flb_test_otel_keep_log_disabled},
     {"kube_otel_exclude_all", flb_test_otel_exclude_all},
+    {"kube_otel_namespace_exclude_enabled", flb_test_otel_namespace_exclude_enabled},
+    {"kube_otel_namespace_exclude_false", flb_test_otel_namespace_exclude_false},
+    {"kube_otel_namespace_exclude_disabled", flb_test_otel_namespace_exclude_disabled},
+    {"kube_otel_namespace_exclude_ignores_stdout_annotation",
+     flb_test_otel_namespace_exclude_ignores_stdout_annotation},
+    {"kube_otel_namespace_exclude_pod_override", flb_test_otel_namespace_exclude_pod_override},
+    {"kube_otel_namespace_exclude_invalid_pod_override",
+     flb_test_otel_namespace_exclude_invalid_pod_override},
+    {"kube_otel_namespace_exclude_stream_override", flb_test_otel_namespace_exclude_stream_override},
+    {"kube_otel_namespace_exclude_with_pod_exclude", flb_test_otel_namespace_exclude_with_pod_exclude},
+    {"kube_otel_namespace_labels_and_annotations", flb_test_otel_namespace_labels_and_annotations},
     {"kube_core_unescaping_text", flb_test_core_unescaping_text},
     {"kube_core_unescaping_json", flb_test_core_unescaping_json},
     {"kube_core_base_with_namespace_labels_and_annotations", flb_test_core_base_with_namespace_labels_and_annotations},
